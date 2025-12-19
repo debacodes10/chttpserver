@@ -1,0 +1,51 @@
+Phase 1 – Minimal TCP Server
+
+    Create a listening socket
+
+    Accept a connection
+
+    Send a hardcoded HTTP response
+
+Phase 2 – HTTP Request Parsing
+
+    Read raw bytes
+
+    Parse request line and headers
+
+    Understand CRLF, methods, paths
+
+Phase 3 – Static File Server
+
+    Serve files from disk
+
+    Handle MIME types
+
+    Handle file errors correctly
+
+Phase 4 – Concurrency
+
+    Handle multiple clients
+
+    Explore:
+
+    fork()
+
+    threads
+
+    select / poll
+
+Phase 5 – Robustness
+
+    Proper error handling
+
+    Prevent crashes on malformed input
+
+    Clean resource management
+
+Phase 6 – Performance (Optional Advanced)
+
+    Non-blocking I/O
+
+    Simple benchmarking
+
+    Discussion of epoll and production servers
