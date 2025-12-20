@@ -22,6 +22,11 @@ int main() {
         perror("socket creation failed");
         exit(EXIT_FAILURE);
     }
+    int opt = 1;
+    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt))<0){
+        perror("setsockopt failed");
+        exit(EXIT_FAILURE);
+    }
 
     // configure server address family
     server_addr.sin_family = AF_INET;
@@ -128,21 +133,84 @@ int main() {
         printf("HTTP/1.1 request missing Host header\n");
     }
 
-    // HTTP 1.1 response
-    const char *response = 
+    // Method Acceptance Logic
+    // Reject methods other than GET with 405
+    if (strcmp(method, "GET") != 0) {
+        const char *response = 
+            "HTTP/1.1 405 Method Not Allowed\r\n"
+            "Content-Length: 18\r\n"
+            "Content-Type: text/plain\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "Method Not Allowed";            ;
+    
+            write(client_socket, response, strlen(response));
+            close(client_socket);
+            close(server_fd);
+            return 0;
+    }
+
+    // Routing Logic
+    if(strcmp(path, "/") == 0){
+        const char *body = "Hello from root";
+        char response[256];
+        
+        snprintf(response, sizeof(response),
         "HTTP/1.1 200 OK\r\n"
-        "Content-Length: 13\r\n"
+        "Content-Length: %zu\r\n"
         "Content-Type: text/plain\r\n"
         "Connection: close\r\n"
         "\r\n"
-        "Hello, world!";
+        "%s",
+        strlen(body), body);
 
-    // write to the socket
-    ssize_t bytes_sent = write(client_socket, response, strlen(response));
-    if (bytes_sent < 0) {
-        perror("write failed");
-        exit(EXIT_FAILURE);
+        write(client_socket, response, strlen(response));
+    } else if(strcmp(path, "/test") == 0){
+        const char *body = "Hello from test";
+        char response[256];
+        
+        snprintf(response, sizeof(response),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: %zu\r\n"
+        "Content-Type: text/plain\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "%s",
+        strlen(body), body);
+
+        write(client_socket, response, strlen(response));
+    } else {
+        const char *body = "Not Found";
+        char response[256];
+
+        snprintf(response, sizeof(response),
+        "HTTP/1.1 404 Not Found\r\n"
+        "Content-Length: %zu\r\n"
+        "Content-Type: text/plain\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "%s",
+        strlen(body), body);
+
+        write(client_socket, response, strlen(response));
     }
+
+
+    // // HTTP 1.1 response
+    // const char *response = 
+    //     "HTTP/1.1 200 OK\r\n"
+    //     "Content-Length: %zu\r\n"
+    //     "Content-Type: text/plain\r\n"
+    //     "Connection: close\r\n"
+    //     "\r\n"
+    //     "Hello, world!";
+
+    // // write to the socket
+    // ssize_t bytes_sent = write(client_socket, response, strlen(response));
+    // if (bytes_sent < 0) {
+    //     perror("write failed");
+    //     exit(EXIT_FAILURE);
+    // }
 
     // release kernel socket objects, frees file
     // descriptors and sends TCP FIN packets
