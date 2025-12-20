@@ -1,12 +1,91 @@
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
 
+#define DOCROOT "./www"
+
+
+
+// helper function for writing bytes
+ssize_t write_all(int fd, const void *buf, size_t count){
+    size_t total = 0;
+    const char *p = buf;
+    while (total < count){
+        ssize_t n = write(fd, p+total, count-total);
+        if(n<=0){
+            return -1;
+        }
+        total += n;
+    }
+    return total;
+}
+
+// helper function for sending error response
+void send_err(int client_fd, int status_code, 
+    const char *status_text){
+        char response[256];
+        snprintf(response, sizeof(response),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Length: %zu\r\n"
+        "Content-Type: text/plain\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "%s",
+        status_code, status_text, strlen(status_text), status_text);
+        write_all(client_fd, response, strlen(response));
+        close(client_fd);
+    }
+
+// helper function for sending file
+void send_file(int client_fd, const char *filepath, off_t filesize){
+    int fd = open(filepath, O_RDONLY);
+    if (fd < 0) {
+        send_err(client_fd, 403, "Forbidden");
+        return;
+    }
+    char headers[256];
+    snprintf(headers, sizeof(headers),
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Length: %zu\r\n"
+    "Content-Type: text/plain\r\n"
+    "Connection: close\r\n"
+    "\r\n", filesize
+    );
+
+    if (write_all(client_fd, headers, strlen(headers)) < 0) {
+        close(fd);
+        close(client_fd);
+        return;
+    }
+    
+    char buff[4096];
+    ssize_t n;
+    while ((n = read(fd, buff, sizeof(buff)))> 0) {
+        if (write_all(client_fd, buff, n) < 0){
+            break;
+        }
+    }
+    if (n<0){
+            perror("read file");
+        }
+    close(fd);
+    close(client_fd);
+}
 
 int main() {
+
+    // handle SIGPIPE
+    signal(SIGPIPE, SIG_IGN);
+
+    // struct for checking file stats
+    struct stat st;
 
     // sockaddr_in describes IPv4 socket address - 
     // address family, port, IP address, padding
@@ -55,12 +134,12 @@ int main() {
     int client_socket;
     struct sockaddr_in client_addr;
     memset(&client_addr, 0, sizeof(client_addr));
-    socklen_t addrlen = sizeof(client_addr);
 
     while (1) {
         // process blocks, and kernel waits for client
         // on connection it removes one connection from the queue,
         // creates a new socket and returns a new file descriptor
+        socklen_t addrlen = sizeof(client_addr);
         client_socket = accept(server_fd, (struct sockaddr *)&client_addr, &addrlen);
         if (client_socket < 0) {
             perror("accept failed");
@@ -82,6 +161,7 @@ int main() {
         printf("Received rqeuest:\n%s\n", buffer);
 
         // reading the buffer
+        // reading headers
         char *headers_end = strstr(buffer, "\r\n\r\n");
         if (headers_end == NULL) {
             printf("Incomplete HTTP headers\n");
@@ -129,6 +209,7 @@ int main() {
             }
             line = next+2;
         }
+        // checking http version
         if (strcmp(version, "HTTP/1.1") == 0 && !host_found){
             printf("HTTP/1.1 request missing Host header\n");
         }
@@ -136,65 +217,41 @@ int main() {
         // Method Acceptance Logic
         // Reject methods other than GET with 405
         if (strcmp(method, "GET") != 0) {
-            const char *response = 
-                "HTTP/1.1 405 Method Not Allowed\r\n"
-                "Content-Length: 18\r\n"
-                "Content-Type: text/plain\r\n"
-                "Connection: close\r\n"
-                "\r\n"
-                "Method Not Allowed";            ;
-        
-                write(client_socket, response, strlen(response));
-                close(client_socket);
-                continue;
+            send_err(client_socket, 405, "Method Not Allowed");
+            continue;
         }
 
         // Routing Logic
-        if(strcmp(path, "/") == 0){
-            const char *body = "Hello from root";
-            char response[256];
-            
-            snprintf(response, sizeof(response),
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Length: %zu\r\n"
-            "Content-Type: text/plain\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-            "%s",
-            strlen(body), body);
+        // reject malicious directory traversal
+        if (strstr(path, "..") != NULL){
+            send_err(client_socket, 403, "Forbidden");
+            continue;
+        }  
 
-            write(client_socket, response, strlen(response));
-        } else if(strcmp(path, "/test") == 0){
-            const char *body = "Hello from test";
-            char response[256];
-            
-            snprintf(response, sizeof(response),
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Length: %zu\r\n"
-            "Content-Type: text/plain\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-            "%s",
-            strlen(body), body);
+        // serve index.html for root
+        if (strcmp(path, "/") == 0){
+            path = "/index.html";
+        } 
 
-            write(client_socket, response, strlen(response));
-        } else {
-            const char *body = "Not Found";
-            char response[256];
+        // build filepath
+        char filepath[512];
+        snprintf(filepath, sizeof(filepath), "%s%s", DOCROOT, path);
 
-            snprintf(response, sizeof(response),
-            "HTTP/1.1 404 Not Found\r\n"
-            "Content-Length: %zu\r\n"
-            "Content-Type: text/plain\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-            "%s",
-            strlen(body), body);
+        // check file existence
+        if (stat(filepath, &st) < 0){
+                send_err(client_socket, 404, "Not Found");
+                continue;
+        } 
 
-            write(client_socket, response, strlen(response));
-        }
+        // check file acceptability
+        if(!S_ISREG(st.st_mode)) {
+                send_err(client_socket, 403, "Forbidden");
+                continue;
+        } 
 
-        close(client_socket);
+        // serve file logic
+        send_file(client_socket, filepath, st.st_size);
+
 
     }
     // release kernel socket objects, frees file
