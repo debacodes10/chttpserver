@@ -57,164 +57,148 @@ int main() {
     memset(&client_addr, 0, sizeof(client_addr));
     socklen_t addrlen = sizeof(client_addr);
 
-    // process blocks, and kernel waits for client
-    // on connection it removes one connection from the queue,
-    // creates a new socket and returns a new file descriptor
-    client_socket = accept(server_fd, (struct sockaddr *)&client_addr, &addrlen);
-    if (client_socket < 0) {
-        perror("accept failed");
-        exit(EXIT_FAILURE);
-    }
-
-    // making a read buffer with padding initialization
-    char buffer[4096];
-    memset(buffer, 0, sizeof(buffer));
-
-    // reading from the socket
-    // subtract 1 to ensure null termination to treat as a string
-    ssize_t bytes_read = read(client_socket, buffer, sizeof(buffer)-1);
-    if (bytes_read < 0) {
-        perror("read failed");
-        close(client_socket);
-        close(server_fd);
-        exit(EXIT_FAILURE);
-    }
-    printf("Received rqeuest:\n%s\n", buffer);
-
-    // reading the buffer
-    char *headers_end = strstr(buffer, "\r\n\r\n");
-    if (headers_end == NULL) {
-        printf("Incomplete HTTP headers\n");
-    }
-
-    char *line_end = strstr(buffer, "\r\n");
-    if (line_end == NULL){
-        printf("Malformed HTTP request\n");
-        close(client_socket);
-        close(server_fd);
-        return 1;
-    } 
-    *line_end = '\0';
-    char *method = strtok(buffer, " ");
-    char *path = strtok(NULL, " ");
-    char *version = strtok(NULL, " ");
-
-    if (!method || !path || !version) {
-        printf("Invalid HTTP request line\n");
-        close(client_socket);
-        close(server_fd);
-        return 1;
-    }
-    
-    printf("Method: %s\n", method);
-    printf("Path: %s\n", path);
-    printf("Version: %s\n", version);
-
-    char *headers = line_end + 2;
-    char *line = headers;
-    int host_found = 0;
-
-    while (line < headers_end) {
-        char *next = strstr(line, "\r\n");
-        if (!next) break;
-
-        *next = '\0';
-        if (*line == '\0') {
-            break;
+    while (1) {
+        // process blocks, and kernel waits for client
+        // on connection it removes one connection from the queue,
+        // creates a new socket and returns a new file descriptor
+        client_socket = accept(server_fd, (struct sockaddr *)&client_addr, &addrlen);
+        if (client_socket < 0) {
+            perror("accept failed");
+            continue;
         }
 
-        printf("Headers: %s\n", line);
-        if (strncasecmp(line, "Host:", 5) == 0){
-            host_found = 1;
-        }
-        line = next+2;
-    }
-    if (strcmp(version, "HTTP/1.1") == 0 && !host_found){
-        printf("HTTP/1.1 request missing Host header\n");
-    }
+        // making a read buffer with padding initialization
+        char buffer[4096];
+        memset(buffer, 0, sizeof(buffer));
 
-    // Method Acceptance Logic
-    // Reject methods other than GET with 405
-    if (strcmp(method, "GET") != 0) {
-        const char *response = 
-            "HTTP/1.1 405 Method Not Allowed\r\n"
-            "Content-Length: 18\r\n"
+        // reading from the socket
+        // subtract 1 to ensure null termination to treat as a string
+        ssize_t bytes_read = read(client_socket, buffer, sizeof(buffer)-1);
+        if (bytes_read < 0) {
+            perror("read failed");
+            close(client_socket);
+            continue;
+        }
+        printf("Received rqeuest:\n%s\n", buffer);
+
+        // reading the buffer
+        char *headers_end = strstr(buffer, "\r\n\r\n");
+        if (headers_end == NULL) {
+            printf("Incomplete HTTP headers\n");
+            close(client_socket);
+            continue;
+        }
+
+        char *line_end = strstr(buffer, "\r\n");
+        if (line_end == NULL){
+            printf("Malformed HTTP request\n");
+            close(client_socket);
+            continue;
+        } 
+        *line_end = '\0'; 
+        char *method = strtok(buffer, " ");
+        char *path = strtok(NULL, " ");
+        char *version = strtok(NULL, " ");
+
+        if (!method || !path || !version) {
+            printf("Invalid HTTP request line\n");
+            close(client_socket);
+            continue;
+        }
+        
+        printf("Method: %s\n", method);
+        printf("Path: %s\n", path);
+        printf("Version: %s\n", version);
+
+        char *headers = line_end + 2;
+        char *line = headers;
+        int host_found = 0;
+
+        while (line < headers_end) {
+            char *next = strstr(line, "\r\n");
+            if (!next) break;
+
+            *next = '\0';
+            if (*line == '\0') {
+                break;
+            }
+
+            printf("Headers: %s\n", line);
+            if (strncasecmp(line, "Host:", 5) == 0){
+                host_found = 1;
+            }
+            line = next+2;
+        }
+        if (strcmp(version, "HTTP/1.1") == 0 && !host_found){
+            printf("HTTP/1.1 request missing Host header\n");
+        }
+
+        // Method Acceptance Logic
+        // Reject methods other than GET with 405
+        if (strcmp(method, "GET") != 0) {
+            const char *response = 
+                "HTTP/1.1 405 Method Not Allowed\r\n"
+                "Content-Length: 18\r\n"
+                "Content-Type: text/plain\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                "Method Not Allowed";            ;
+        
+                write(client_socket, response, strlen(response));
+                close(client_socket);
+                continue;
+        }
+
+        // Routing Logic
+        if(strcmp(path, "/") == 0){
+            const char *body = "Hello from root";
+            char response[256];
+            
+            snprintf(response, sizeof(response),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: %zu\r\n"
             "Content-Type: text/plain\r\n"
             "Connection: close\r\n"
             "\r\n"
-            "Method Not Allowed";            ;
-    
+            "%s",
+            strlen(body), body);
+
             write(client_socket, response, strlen(response));
-            close(client_socket);
-            close(server_fd);
-            return 0;
+        } else if(strcmp(path, "/test") == 0){
+            const char *body = "Hello from test";
+            char response[256];
+            
+            snprintf(response, sizeof(response),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: %zu\r\n"
+            "Content-Type: text/plain\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "%s",
+            strlen(body), body);
+
+            write(client_socket, response, strlen(response));
+        } else {
+            const char *body = "Not Found";
+            char response[256];
+
+            snprintf(response, sizeof(response),
+            "HTTP/1.1 404 Not Found\r\n"
+            "Content-Length: %zu\r\n"
+            "Content-Type: text/plain\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "%s",
+            strlen(body), body);
+
+            write(client_socket, response, strlen(response));
+        }
+
+        close(client_socket);
+
     }
-
-    // Routing Logic
-    if(strcmp(path, "/") == 0){
-        const char *body = "Hello from root";
-        char response[256];
-        
-        snprintf(response, sizeof(response),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Length: %zu\r\n"
-        "Content-Type: text/plain\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-        "%s",
-        strlen(body), body);
-
-        write(client_socket, response, strlen(response));
-    } else if(strcmp(path, "/test") == 0){
-        const char *body = "Hello from test";
-        char response[256];
-        
-        snprintf(response, sizeof(response),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Length: %zu\r\n"
-        "Content-Type: text/plain\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-        "%s",
-        strlen(body), body);
-
-        write(client_socket, response, strlen(response));
-    } else {
-        const char *body = "Not Found";
-        char response[256];
-
-        snprintf(response, sizeof(response),
-        "HTTP/1.1 404 Not Found\r\n"
-        "Content-Length: %zu\r\n"
-        "Content-Type: text/plain\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-        "%s",
-        strlen(body), body);
-
-        write(client_socket, response, strlen(response));
-    }
-
-
-    // // HTTP 1.1 response
-    // const char *response = 
-    //     "HTTP/1.1 200 OK\r\n"
-    //     "Content-Length: %zu\r\n"
-    //     "Content-Type: text/plain\r\n"
-    //     "Connection: close\r\n"
-    //     "\r\n"
-    //     "Hello, world!";
-
-    // // write to the socket
-    // ssize_t bytes_sent = write(client_socket, response, strlen(response));
-    // if (bytes_sent < 0) {
-    //     perror("write failed");
-    //     exit(EXIT_FAILURE);
-    // }
-
     // release kernel socket objects, frees file
     // descriptors and sends TCP FIN packets
-    close(client_socket);
     close(server_fd);
 
     return 0;
