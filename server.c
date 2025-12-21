@@ -48,7 +48,8 @@ void send_err(int client_fd, int status_code,
     }
 
 // helper function for sending file
-void send_file(int client_fd, const char *filepath, off_t filesize){
+void send_file(int client_fd, const char *filepath, off_t filesize, const char *mime,
+int head_only){
     int fd = open(filepath, O_RDONLY);
     if (fd < 0) {
         send_err(client_fd, 403, "Forbidden");
@@ -58,9 +59,9 @@ void send_file(int client_fd, const char *filepath, off_t filesize){
     snprintf(headers, sizeof(headers),
     "HTTP/1.1 200 OK\r\n"
     "Content-Length: %zu\r\n"
-    "Content-Type: text/plain\r\n"
+    "Content-Type: %s\r\n"
     "Connection: close\r\n"
-    "\r\n", filesize
+    "\r\n", filesize, mime
     );
 
     if (write_all(client_fd, headers, strlen(headers)) < 0) {
@@ -69,18 +70,40 @@ void send_file(int client_fd, const char *filepath, off_t filesize){
         return;
     }
     
-    char buff[4096];
-    ssize_t n;
-    while ((n = read(fd, buff, sizeof(buff)))> 0) {
-        if (write_all(client_fd, buff, n) < 0){
-            break;
+    if(!head_only){
+        char buff[4096];
+        ssize_t n;
+        while ((n = read(fd, buff, sizeof(buff)))> 0) {
+            if (write_all(client_fd, buff, n) < 0){
+                break;
+            }
         }
+        if (n<0){
+                perror("read file");
+            }
     }
-    if (n<0){
-            perror("read file");
-        }
     close(fd);
     close(client_fd);
+}
+
+// mime detection function
+const char *get_mime_type(const char *path){
+    const char *ext = strrchr(path, '.');
+    if (!ext) return "application/octet-stream";
+
+    if (strcmp(ext, ".html") == 0) return "text/html";
+    if (strcmp(ext, ".htm")  == 0) return "text/html";
+    if (strcmp(ext, ".css")  == 0) return "text/css";
+    if (strcmp(ext, ".js")   == 0) return "application/javascript";
+    if (strcmp(ext, ".json") == 0) return "application/json";
+    if (strcmp(ext, ".png")  == 0) return "image/png";
+    if (strcmp(ext, ".jpg")  == 0) return "image/jpeg";
+    if (strcmp(ext, ".jpeg") == 0) return "image/jpeg";
+    if (strcmp(ext, ".gif")  == 0) return "image/gif";
+    if (strcmp(ext, ".svg")  == 0) return "image/svg+xml";
+    if (strcmp(ext, ".txt")  == 0) return "text/plain";
+
+    return "application/octet-stream";
 }
 
 // function for handling socket request
@@ -158,8 +181,13 @@ void handle_req(int client_fd) {
         }
 
         // Method Acceptance Logic
+        int is_head = 0;
         // Reject methods other than GET with 405
-        if (strcmp(method, "GET") != 0) {
+        if (strcmp(method, "GET") == 0) {
+            is_head = 0;
+        } else if(strcmp(method, "HEAD") == 0){
+            is_head = 1;
+        }else {
             send_err(client_fd, 405, "Method Not Allowed");
             return;
         }
@@ -193,7 +221,8 @@ void handle_req(int client_fd) {
         } 
 
         // serve file logic
-        send_file(client_fd, filepath, st.st_size);
+        const char *mime = get_mime_type(filepath);
+        send_file(client_fd, filepath, st.st_size, mime, is_head);
 
 
     }
@@ -291,9 +320,13 @@ int main() {
         }
 
         if (pid == 0){
+            // child
             close(server_fd);
             handle_req(client_socket);
             exit(0);
+        } else {
+            // parent
+            close(client_socket);
         }
 
     }
