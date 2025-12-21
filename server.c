@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <sys/wait.h>
+#include <arpa/inet.h>
 
 #define DOCROOT "./www"
 
@@ -29,6 +30,19 @@ ssize_t write_all(int fd, const void *buf, size_t count){
         total += n;
     }
     return total;
+}
+
+// access log function
+void log_access(const char *client_ip, 
+const char *method,
+const char *path,
+const char *version,
+int status,
+off_t bytes){
+    fprintf(stdout, 
+    "%s \"%s %s %s\" %d %ld\n",
+    client_ip, method, path, version, status, (long)bytes);
+    fflush(stdout);    
 }
 
 // helper function for sending error response
@@ -107,7 +121,7 @@ const char *get_mime_type(const char *path){
 }
 
 // function for handling socket request
-void handle_req(int client_fd) {
+void handle_req(int client_fd, const char *client_ip) {
 
     // struct for checking file stats
     struct stat st;
@@ -189,6 +203,7 @@ void handle_req(int client_fd) {
             is_head = 1;
         }else {
             send_err(client_fd, 405, "Method Not Allowed");
+            log_access(client_ip, method, path, version, 405, 0);
             return;
         }
 
@@ -196,6 +211,7 @@ void handle_req(int client_fd) {
         // reject malicious directory traversal
         if (strstr(path, "..") != NULL){
             send_err(client_fd, 403, "Forbidden");
+            log_access(client_ip, method, path, version, 403, 0);
             return;
         }  
 
@@ -211,17 +227,20 @@ void handle_req(int client_fd) {
         // check file existence
         if (stat(filepath, &st) < 0){
                 send_err(client_fd, 404, "Not Found");
+                log_access(client_ip, method, path, version, 404, 0);
                 return;
         } 
 
         // check file acceptability
         if(!S_ISREG(st.st_mode)) {
                 send_err(client_fd, 403, "Forbidden");
+                log_access(client_ip, method, path, version, 403, 0);
                 return;
         } 
 
         // serve file logic
         const char *mime = get_mime_type(filepath);
+        log_access(client_ip, method, path, version, 200, st.st_size);
         send_file(client_fd, filepath, st.st_size, mime, is_head);
 
 
@@ -312,6 +331,9 @@ int main() {
             continue;
         }
 
+        char client_ip[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, sizeof(client_ip));
+
         pid_t pid = fork();
         if (pid<0){
             perror("fork failed");
@@ -322,7 +344,7 @@ int main() {
         if (pid == 0){
             // child
             close(server_fd);
-            handle_req(client_socket);
+            handle_req(client_socket, client_ip);
             exit(0);
         } else {
             // parent
