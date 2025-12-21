@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <stdio.h>
@@ -8,6 +10,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <errno.h>
+#include <sys/wait.h>
 
 #define DOCROOT "./www"
 
@@ -79,13 +83,146 @@ void send_file(int client_fd, const char *filepath, off_t filesize){
     close(client_fd);
 }
 
+// function for handling socket request
+void handle_req(int client_fd) {
+
+    // struct for checking file stats
+    struct stat st;
+
+    // making a read buffer with padding initialization
+        char buffer[4096];
+        memset(buffer, 0, sizeof(buffer));
+
+        // reading from the socket
+        // subtract 1 to ensure null termination to treat as a string
+        ssize_t bytes_read = read(client_fd, buffer, sizeof(buffer)-1);
+        if (bytes_read < 0) {
+            perror("read failed");
+            close(client_fd);
+            return;
+        }
+        printf("Received rqeuest:\n%s\n", buffer);
+
+        // reading the buffer
+        // reading headers
+        char *headers_end = strstr(buffer, "\r\n\r\n");
+        if (headers_end == NULL) {
+            printf("Incomplete HTTP headers\n");
+            close(client_fd);
+            return;
+        }
+
+        char *line_end = strstr(buffer, "\r\n");
+        if (line_end == NULL){
+            printf("Malformed HTTP request\n");
+            close(client_fd);
+            return;
+        } 
+        *line_end = '\0'; 
+        char *method = strtok(buffer, " ");
+        char *path = strtok(NULL, " ");
+        char *version = strtok(NULL, " ");
+
+        if (!method || !path || !version) {
+            printf("Invalid HTTP request line\n");
+            close(client_fd);
+            return;
+        }
+        
+        printf("Method: %s\n", method);
+        printf("Path: %s\n", path);
+        printf("Version: %s\n", version);
+
+        char *headers = line_end + 2;
+        char *line = headers;
+        int host_found = 0;
+
+        while (line < headers_end) {
+            char *next = strstr(line, "\r\n");
+            if (!next) break;
+
+            *next = '\0';
+            if (*line == '\0') {
+                break;
+            }
+
+            printf("Headers: %s\n", line);
+            if (strncasecmp(line, "Host:", 5) == 0){
+                host_found = 1;
+            }
+            line = next+2;
+        }
+        // checking http version
+        if (strcmp(version, "HTTP/1.1") == 0 && !host_found){
+            printf("HTTP/1.1 request missing Host header\n");
+        }
+
+        // Method Acceptance Logic
+        // Reject methods other than GET with 405
+        if (strcmp(method, "GET") != 0) {
+            send_err(client_fd, 405, "Method Not Allowed");
+            return;
+        }
+
+        // Routing Logic
+        // reject malicious directory traversal
+        if (strstr(path, "..") != NULL){
+            send_err(client_fd, 403, "Forbidden");
+            return;
+        }  
+
+        // serve index.html for root
+        if (strcmp(path, "/") == 0){
+            path = "/index.html";
+        } 
+
+        // build filepath
+        char filepath[512];
+        snprintf(filepath, sizeof(filepath), "%s%s", DOCROOT, path);
+
+        // check file existence
+        if (stat(filepath, &st) < 0){
+                send_err(client_fd, 404, "Not Found");
+                return;
+        } 
+
+        // check file acceptability
+        if(!S_ISREG(st.st_mode)) {
+                send_err(client_fd, 403, "Forbidden");
+                return;
+        } 
+
+        // serve file logic
+        send_file(client_fd, filepath, st.st_size);
+
+
+    }
+
+// reap children
+void reap_children(int signo){
+    (void)signo;
+
+    while (waitpid(-1, NULL, WNOHANG)>0){
+        // reap dead children
+    }
+}
+
 int main() {
 
     // handle SIGPIPE
     signal(SIGPIPE, SIG_IGN);
 
-    // struct for checking file stats
-    struct stat st;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = reap_children;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+
+
+    if(sigaction(SIGCHLD, &sa, NULL) < 0){
+        perror("sigaction");
+        exit(EXIT_FAILURE);
+    }
 
     // sockaddr_in describes IPv4 socket address - 
     // address family, port, IP address, padding
@@ -146,114 +283,21 @@ int main() {
             continue;
         }
 
-        // making a read buffer with padding initialization
-        char buffer[4096];
-        memset(buffer, 0, sizeof(buffer));
-
-        // reading from the socket
-        // subtract 1 to ensure null termination to treat as a string
-        ssize_t bytes_read = read(client_socket, buffer, sizeof(buffer)-1);
-        if (bytes_read < 0) {
-            perror("read failed");
-            close(client_socket);
-            continue;
-        }
-        printf("Received rqeuest:\n%s\n", buffer);
-
-        // reading the buffer
-        // reading headers
-        char *headers_end = strstr(buffer, "\r\n\r\n");
-        if (headers_end == NULL) {
-            printf("Incomplete HTTP headers\n");
+        pid_t pid = fork();
+        if (pid<0){
+            perror("fork failed");
             close(client_socket);
             continue;
         }
 
-        char *line_end = strstr(buffer, "\r\n");
-        if (line_end == NULL){
-            printf("Malformed HTTP request\n");
-            close(client_socket);
-            continue;
-        } 
-        *line_end = '\0'; 
-        char *method = strtok(buffer, " ");
-        char *path = strtok(NULL, " ");
-        char *version = strtok(NULL, " ");
-
-        if (!method || !path || !version) {
-            printf("Invalid HTTP request line\n");
-            close(client_socket);
-            continue;
+        if (pid == 0){
+            close(server_fd);
+            handle_req(client_socket);
+            exit(0);
         }
-        
-        printf("Method: %s\n", method);
-        printf("Path: %s\n", path);
-        printf("Version: %s\n", version);
-
-        char *headers = line_end + 2;
-        char *line = headers;
-        int host_found = 0;
-
-        while (line < headers_end) {
-            char *next = strstr(line, "\r\n");
-            if (!next) break;
-
-            *next = '\0';
-            if (*line == '\0') {
-                break;
-            }
-
-            printf("Headers: %s\n", line);
-            if (strncasecmp(line, "Host:", 5) == 0){
-                host_found = 1;
-            }
-            line = next+2;
-        }
-        // checking http version
-        if (strcmp(version, "HTTP/1.1") == 0 && !host_found){
-            printf("HTTP/1.1 request missing Host header\n");
-        }
-
-        // Method Acceptance Logic
-        // Reject methods other than GET with 405
-        if (strcmp(method, "GET") != 0) {
-            send_err(client_socket, 405, "Method Not Allowed");
-            continue;
-        }
-
-        // Routing Logic
-        // reject malicious directory traversal
-        if (strstr(path, "..") != NULL){
-            send_err(client_socket, 403, "Forbidden");
-            continue;
-        }  
-
-        // serve index.html for root
-        if (strcmp(path, "/") == 0){
-            path = "/index.html";
-        } 
-
-        // build filepath
-        char filepath[512];
-        snprintf(filepath, sizeof(filepath), "%s%s", DOCROOT, path);
-
-        // check file existence
-        if (stat(filepath, &st) < 0){
-                send_err(client_socket, 404, "Not Found");
-                continue;
-        } 
-
-        // check file acceptability
-        if(!S_ISREG(st.st_mode)) {
-                send_err(client_socket, 403, "Forbidden");
-                continue;
-        } 
-
-        // serve file logic
-        send_file(client_socket, filepath, st.st_size);
-
 
     }
+        
     // release kernel socket objects, frees file
     // descriptors and sends TCP FIN packets
     close(server_fd);
