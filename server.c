@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -47,35 +48,38 @@ off_t bytes){
 
 // helper function for sending error response
 void send_err(int client_fd, int status_code, 
-    const char *status_text){
+    const char *status_text, int keep_alive, const char *resp_version){
         char response[256];
+        const char *conn_hdr = keep_alive ? "keep-alive" : "close";
         snprintf(response, sizeof(response),
-        "HTTP/1.1 %d %s\r\n"
+        "%s %d %s\r\n"
         "Content-Length: %zu\r\n"
         "Content-Type: text/plain\r\n"
-        "Connection: close\r\n"
+        "Connection: %s\r\n"
         "\r\n"
-        "%s",
-        status_code, status_text, strlen(status_text), status_text);
+        "%s", resp_version,
+        status_code, status_text, strlen(status_text), conn_hdr, status_text);
         write_all(client_fd, response, strlen(response));
-        close(client_fd);
+
     }
 
 // helper function for sending file
 void send_file(int client_fd, const char *filepath, off_t filesize, const char *mime,
-int head_only){
+int head_only, int keep_alive, const char *resp_version){
+
     int fd = open(filepath, O_RDONLY);
     if (fd < 0) {
-        send_err(client_fd, 403, "Forbidden");
+        send_err(client_fd, 403, "Forbidden", 1, resp_version);
         return;
     }
     char headers[256];
+    const char *conn_hdr = keep_alive ? "keep-alive" : "close";
     snprintf(headers, sizeof(headers),
-    "HTTP/1.1 200 OK\r\n"
+    "%s 200 OK\r\n"
     "Content-Length: %zu\r\n"
     "Content-Type: %s\r\n"
-    "Connection: close\r\n"
-    "\r\n", filesize, mime
+    "Connection: %s\r\n"
+    "\r\n", resp_version, filesize, mime, conn_hdr
     );
 
     if (write_all(client_fd, headers, strlen(headers)) < 0) {
@@ -97,7 +101,6 @@ int head_only){
             }
     }
     close(fd);
-    close(client_fd);
 }
 
 // mime detection function
@@ -121,129 +124,189 @@ const char *get_mime_type(const char *path){
 }
 
 // function for handling socket request
-void handle_req(int client_fd, const char *client_ip) {
+void handle_connection(int client_fd, const char *client_ip ) {
 
     // struct for checking file stats
     struct stat st;
 
     // making a read buffer with padding initialization
-        char buffer[4096];
+        char buffer[8192];
+        size_t buf_len = 0;
         memset(buffer, 0, sizeof(buffer));
+
+        // default response version
+        const char *resp_version = "HTTP/1.1";
 
         // reading from the socket
         // subtract 1 to ensure null termination to treat as a string
-        ssize_t bytes_read = read(client_fd, buffer, sizeof(buffer)-1);
-        if (bytes_read < 0) {
-            perror("read failed");
-            close(client_fd);
-            return;
-        }
-        printf("Received rqeuest:\n%s\n", buffer);
+        while (1) {
 
-        // reading the buffer
-        // reading headers
-        char *headers_end = strstr(buffer, "\r\n\r\n");
-        if (headers_end == NULL) {
-            printf("Incomplete HTTP headers\n");
-            close(client_fd);
-            return;
-        }
+            // default keep-alive for HTTP/1.1
+            int keep_alive = 1;
 
-        char *line_end = strstr(buffer, "\r\n");
-        if (line_end == NULL){
-            printf("Malformed HTTP request\n");
-            close(client_fd);
-            return;
-        } 
-        *line_end = '\0'; 
-        char *method = strtok(buffer, " ");
-        char *path = strtok(NULL, " ");
-        char *version = strtok(NULL, " ");
-
-        if (!method || !path || !version) {
-            printf("Invalid HTTP request line\n");
-            close(client_fd);
-            return;
-        }
-        
-        printf("Method: %s\n", method);
-        printf("Path: %s\n", path);
-        printf("Version: %s\n", version);
-
-        char *headers = line_end + 2;
-        char *line = headers;
-        int host_found = 0;
-
-        while (line < headers_end) {
-            char *next = strstr(line, "\r\n");
-            if (!next) break;
-
-            *next = '\0';
-            if (*line == '\0') {
-                break;
-            }
-
-            printf("Headers: %s\n", line);
-            if (strncasecmp(line, "Host:", 5) == 0){
-                host_found = 1;
-            }
-            line = next+2;
-        }
-        // checking http version
-        if (strcmp(version, "HTTP/1.1") == 0 && !host_found){
-            printf("HTTP/1.1 request missing Host header\n");
-        }
-
-        // Method Acceptance Logic
-        int is_head = 0;
-        // Reject methods other than GET with 405
-        if (strcmp(method, "GET") == 0) {
-            is_head = 0;
-        } else if(strcmp(method, "HEAD") == 0){
-            is_head = 1;
-        }else {
-            send_err(client_fd, 405, "Method Not Allowed");
-            log_access(client_ip, method, path, version, 405, 0);
-            return;
-        }
-
-        // Routing Logic
-        // reject malicious directory traversal
-        if (strstr(path, "..") != NULL){
-            send_err(client_fd, 403, "Forbidden");
-            log_access(client_ip, method, path, version, 403, 0);
-            return;
-        }  
-
-        // serve index.html for root
-        if (strcmp(path, "/") == 0){
-            path = "/index.html";
-        } 
-
-        // build filepath
-        char filepath[512];
-        snprintf(filepath, sizeof(filepath), "%s%s", DOCROOT, path);
-
-        // check file existence
-        if (stat(filepath, &st) < 0){
-                send_err(client_fd, 404, "Not Found");
-                log_access(client_ip, method, path, version, 404, 0);
+            ssize_t bytes_read = read(client_fd, buffer+buf_len, sizeof(buffer)-buf_len);
+            if (bytes_read == 0) {
+                close(client_fd);
                 return;
-        } 
+            } else if (bytes_read < 0) {
+                if (errno == EINTR) continue;
+                perror("read failed");
+                close(client_fd);
+                return;
+            }
+            buf_len += bytes_read;
 
-        // check file acceptability
-        if(!S_ISREG(st.st_mode)) {
-                send_err(client_fd, 403, "Forbidden");
+            // reading the buffer
+            // reading headers
+            char *headers_end_req;
+            while ((headers_end_req = memmem(buffer, buf_len, "\r\n\r\n", 4))){
+
+                size_t req_len = headers_end_req + 4 - buffer;
+
+                char request[4096];
+                if (req_len>=sizeof(request)){
+                    send_err(client_fd, 413, "Request Too Large", 0, resp_version);
+                    return;
+                }
+                memcpy(request, buffer, req_len);
+                request[req_len] = '\0';
+
+                char *line_end = strstr(request, "\r\n");
+                if (line_end == NULL){
+                    send_err(client_fd, 400, "Bad Request", 0, resp_version);
+                    return;
+                } 
+                *line_end = '\0'; 
+                char *sp1 = strchr(request, ' ');
+                if (!sp1) {
+                    send_err(client_fd, 400, "Bad Request", 0, resp_version);
+                    return;
+                }
+                *sp1 = '\0';
+                char *method = request;
+                char *sp2 = strchr(sp1+1, ' ');
+                if(!sp2){
+                    send_err(client_fd, 400, "Bad Request", 0, resp_version);
+                    return;
+                }
+                *sp2 = '\0';
+                char *path = sp1+1;
+                char *version = sp2+1;
+
+
+                if (!method || !path || !version) {
+                    printf("Invalid HTTP request line\n");
+                    close(client_fd);
+                    return;
+                }
+                
+                printf("Method: %s\n", method);
+                printf("Path: %s\n", path);
+                printf("Version: %s\n", version);
+
+                char *headers = line_end + 2;
+                char *line = headers;
+                int host_found = 0;
+
+                while (line < headers_end_req) {
+                    char *next = strstr(line, "\r\n");
+                    if (!next) break;
+
+                    *next = '\0';
+                    if (*line == '\0') {
+                        break;
+                    }
+
+                    printf("Headers: %s\n", line);
+                    if (strncasecmp(line, "Host:", 5) == 0){
+                        host_found = 1;
+                    }
+
+                    if (strncasecmp(line, "Connection:", 11) == 0){
+                        if (strstr(line, "close")){
+                            keep_alive = 0;
+                        } else if (strstr(line, "keep-alive")){
+                            keep_alive = 1;
+                        }
+                    }
+                    line = next+2;
+                }
+
+                // default response version
+                const char *resp_version = "HTTP/1.1";
+
+                // checking http version
+            if (strcmp(version, "HTTP/1.1") == 0 && !host_found){
+                send_err(client_fd, 400, "Bad Request", 0, resp_version);
+                return;
+            }
+
+            if (strcmp(version, "HTTP/1.0")==0){
+                keep_alive = 0;
+            }
+
+            // Method Acceptance Logic
+            int is_head = 0;
+            // Reject methods other than GET with 405
+            if (strcmp(method, "GET") == 0) {
+                is_head = 0;
+            } else if(strcmp(method, "HEAD") == 0){
+                is_head = 1;
+            }else {
+                send_err(client_fd, 405, "Method Not Allowed", keep_alive, resp_version);
+                log_access(client_ip, method, path, version, 405, 0);
+                return;
+            }
+
+            // Routing Logic
+            // reject malicious directory traversal
+            if (strstr(path, "..") != NULL){
+                send_err(client_fd, 403, "Forbidden", keep_alive, resp_version);
                 log_access(client_ip, method, path, version, 403, 0);
                 return;
-        } 
+            }  
 
-        // serve file logic
-        const char *mime = get_mime_type(filepath);
-        log_access(client_ip, method, path, version, 200, st.st_size);
-        send_file(client_fd, filepath, st.st_size, mime, is_head);
+            // serve index.html for root
+            if (strcmp(path, "/") == 0){
+                path = "/index.html";
+            } 
 
+            // build filepath
+            char filepath[512];
+            snprintf(filepath, sizeof(filepath), "%s%s", DOCROOT, path);
 
+            // check file existence
+            if (stat(filepath, &st) < 0){
+                    send_err(client_fd, 404, "Not Found", keep_alive, resp_version);
+                    log_access(client_ip, method, path, version, 404, 0);
+                    return;
+            } 
+
+            // check file acceptability
+            if(!S_ISREG(st.st_mode)) {
+                    send_err(client_fd, 403, "Forbidden", keep_alive, resp_version);
+                    log_access(client_ip, method, path, version, 403, 0);
+                    return;
+            } 
+
+            // serve file logic
+            const char *mime = get_mime_type(filepath);
+            off_t logged_bytes = is_head ? 0 : st.st_size;
+            log_access(client_ip, method, path, version, 200, logged_bytes);
+            send_file(client_fd, filepath, st.st_size, mime, is_head, keep_alive, "HTTP/1.1");
+            
+            memmove(buffer, buffer+req_len, buf_len - req_len);
+            buf_len -= req_len;
+
+            if (!keep_alive){
+                close(client_fd);
+                return;
+            }
+
+            }
+
+        }
+        close(client_fd);
     }
 
 // reap children
@@ -344,7 +407,7 @@ int main() {
         if (pid == 0){
             // child
             close(server_fd);
-            handle_req(client_socket, client_ip);
+            handle_connection(client_socket, client_ip);
             exit(0);
         } else {
             // parent
